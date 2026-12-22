@@ -9,8 +9,11 @@
 import argparse
 import pysam
 import numpy as np
-from collections import defaultdict
+from collections import Counter, deque
+from itertools import islice
+from contextlib import ExitStack
 import os
+import tempfile
 import multiprocessing as mp
 import copy
 import time
@@ -21,11 +24,11 @@ parser.add_argument("-insam", "--insam", nargs="?", type=str, default="none", he
 parser.add_argument("-outname", "--outname", nargs="?", type=str, default="none", help = "output file name")
 parser.add_argument("-genome", "--genome", nargs="?", type=str, default="none", help = "unconverted genome")
 parser.add_argument("-gtf", "--gtf", nargs="?", type=str, default="none", help = "GTF file from gencode")
-parser.add_argument("-p", "--Threads", nargs="?", type=str, default='1', help = "The number of threads")
+parser.add_argument("-p", "--Threads", type=int, default=1, help="Number of correction processes (default: 1)")
 parser.add_argument("-bz", "--batchsize", nargs="?", type=int, default=100000, help = "The number of reads processed in a batch. (default:100000)")
 parser.add_argument("--c2u_rate_threshold", type=float, default=0.05,help="Background C-to-U rate threshold for half-weighted mismatches (default: 0.05).")
 parser.add_argument("-SC_pval", "--SC_pval", nargs="?", type=float, default=0.001, help = "P-value for the cutoff of LLR test. (default:0.001)")
-parser.add_argument("-match_ratio", "--match_ratio", nargs="?", type=float, default=0.7, help = "The minimum ratio of bases match to reference in softclip region. (default:0.75)")
+parser.add_argument("-match_ratio", "--match_ratio", nargs="?", type=float, default=0.7, help = "The minimum ratio of bases match to reference in softclip region. (default:0.7)")
 parser.add_argument("-minSC", "--min_softclip", nargs="?", type=int, default=5, help = "The minimum softclip length included in correction. (default:5)")
 parser.add_argument("--bootstrap_n", type=int, default=100000, help="H0 simulations per reference condition. (default:100000)")
 parser.add_argument("--bam", action="store_true", help="If specified, output file as bam.")
@@ -46,27 +49,22 @@ C2Ulevel = args.c2u_rate_threshold
 outbam = args.bam
 
 BASE_TO_IDX = {'A': 0, 'T': 1, 'C': 2, 'G': 3}
-EPSILON = 1e-5 # 
-BOOTSTRAP_N_SIM = args.bootstrap_n  # Set --bootstrap_n 10000 to reduce simulation.
+EPSILON = 1e-5
+BOOTSTRAP_N_SIM = args.bootstrap_n  # Set --bootstrap_n 10000 to reduce simulation count.
 BOOTSTRAP_BATCH_SIZE = 2000  # Simulate in small batches to limit temporary memory.
 BOOTSTRAP_CACHE_SIZE = 1000  # Maximum cached reference conditions per chunk and strand.
 
+if Threads < 1 or not chunk_size or chunk_size < 1 or BOOTSTRAP_N_SIM < 1:
+    parser.error("-p, -bz and --bootstrap_n must be positive")
 if not 1 / (BOOTSTRAP_N_SIM + 1) <= pvalue < 1:
     parser.error(f"--SC_pval must be >= 1/({BOOTSTRAP_N_SIM}+1) and < 1")
 
-def load_exons_and_splice_sites(gtf_file):
-    """
-    extract exon annotations and splice junctions of multi-exon transcripts from the GTF file
-    return: (exons_by_transcript, splice_sites)
-    """
+def load_splice_sites(gtf_file):
+    """Map boundaries directly to adjacent exons in transcript encounter order."""
     exons_by_transcript = {}
     splice_sites = {}
-    # only keep multi-exon transcripts
-    multi_exon_transcripts = {}
-
     if gtf_file == "none":
-        return multi_exon_transcripts, splice_sites
-
+        return splice_sites
 
     tid_pattern = re.compile(r'transcript_id[\s\t]+(?:\"([^\"]+)\"|([^;\s\t]+))')
 
@@ -82,7 +80,7 @@ def load_exons_and_splice_sites(gtf_file):
 
             chrom = fields[0]
             start = int(fields[3]) - 1  # 1-based to 0-based
-            end = int(fields[4]) - 1    # 1-based to 0-based
+            end = int(fields[4])        # exclusive end in 0-based coordinates
             strand = fields[6]
             info = fields[8]
 
@@ -98,154 +96,171 @@ def load_exons_and_splice_sites(gtf_file):
 
 
     for tid, exons in exons_by_transcript.items():
-        if len(exons) > 1:
-            exons_sorted = sorted(exons, key=lambda x: x[1])
-            multi_exon_transcripts[tid] = exons_sorted
-
-            chrom = exons_sorted[0][0]
-            if chrom not in splice_sites:
-                splice_sites[chrom] = {}
-            strand = exons_sorted[0][3]
-
-            for i in range(len(exons_sorted) - 1):
-                # donor site: exon end + 1
-                donor_pos = exons_sorted[i][2] + 1
-                if donor_pos not in splice_sites[chrom]:
-                    splice_sites[chrom][donor_pos] = []
-                splice_sites[chrom][donor_pos].append((strand, tid, 'donor'))
-
-                # acceptor site: next exon start
-                acceptor_pos = exons_sorted[i+1][1]  # 0-based
-                if acceptor_pos not in splice_sites[chrom]:
-                    splice_sites[chrom][acceptor_pos] = []
-                splice_sites[chrom][acceptor_pos].append((strand, tid, 'acceptor'))
-
-    return multi_exon_transcripts, splice_sites
-
-
-def compute_softclip_base_freq(sam_path, n_reads=5000000):
-    """
-    Calculate strand-specific nucleotide frequencies in soft-clipped regions
-    """
-    sc_pos_count = defaultdict(int)
-    sc_neg_count = defaultdict(int)
-    sc_pos_total = 0
-    sc_neg_total = 0
-
-    with pysam.AlignmentFile(sam_path, "r") as samfile:
-        for i, read in enumerate(samfile):
-            if i >= n_reads:
-                break
-
-            cigar = read.cigartuples
-            read_seq = read.query_sequence
-            read_pos = 0
-
-            for op, length in cigar:
-                if read_pos >= len(read_seq):
-                    break
-
-                if op == 4:  # Softclip
-                    end_pos = min(read_pos + length, len(read_seq))
-                    sc_frag = read_seq[read_pos:end_pos]
-
-                    for base in sc_frag:
-                        if base in 'ATCG':
-                            if read.is_reverse:
-                                sc_neg_count[base] += 1
-                                sc_neg_total += 1
-                            else:
-                                sc_pos_count[base] += 1
-                                sc_pos_total += 1
-
-                    read_pos = end_pos
-
-                elif op in [0, 1, 7, 8]:  # M/I/=/X
-                    read_pos = min(read_pos + length, len(read_seq))
-
-    sc_pos_theta = {b: sc_pos_count[b] / sc_pos_total if sc_pos_count[b] > 0 else EPSILON for b in 'ATCG'}
-    sc_neg_theta = {b: sc_neg_count[b] / sc_neg_total if sc_neg_count[b] > 0 else EPSILON for b in 'ATCG'}
-
-    sc_pos_theta = {k: v / sum(sc_pos_theta.values()) for k, v in sc_pos_theta.items()}
-    sc_neg_theta = {k: v / sum(sc_neg_theta.values()) for k, v in sc_neg_theta.items()}
-    # Precompute log frequencies.
-    sc_pos_log_theta = {b: np.log(sc_pos_theta[b]) for b in 'ATCG'}
-    sc_neg_log_theta = {b: np.log(sc_neg_theta[b]) for b in 'ATCG'}
-
-    return sc_pos_theta, sc_neg_theta, sc_pos_log_theta, sc_neg_log_theta
-
-
-def fetch_aligned_reference(read, ref_fasta):
-    """Fetch reference bases by alignment block, skipping intervening introns."""
-    ref_by_pos = {}
-    for start, end in read.get_blocks():
-        try:
-            ref_seq = ref_fasta.fetch(read.reference_name, start, end).upper()
-        except Exception:
+        if len(exons) < 2:
             continue
-        for offset, base in enumerate(ref_seq):
-            ref_by_pos[start + offset] = base
-    return ref_by_pos
+        exons.sort(key=lambda x: x[1])
+        sites = splice_sites.setdefault(exons[0][0], {})
+        strand = exons[0][3]
+        # Retain the first neighbor per transcript and boundary, even for
+        # repeated exon coordinates in the annotation.
+        donors, acceptors = set(), set()
+        for left, right in zip(exons, exons[1:]):
+            donor, acceptor = left[2], right[1]
+            if donor not in donors:
+                sites.setdefault(donor, []).append((strand, tid, False, right[1], right[2]))
+                donors.add(donor)
+            if acceptor not in acceptors:
+                sites.setdefault(acceptor, []).append((strand, tid, True, left[1], left[2]))
+                acceptors.add(acceptor)
+        exons.clear()
+    return splice_sites
 
 
-def build_strand_specific_transfer_matrices(sam_path, ref_fasta_path, n_reads=5000000):
-    """
-    Construct strand-specific nucleotide transition matrices for aligned matched regions
-    """
-    ref_fasta = pysam.FastaFile(ref_fasta_path)
-    ref_bases = 'ATCG'
+# Encode an aligned (reference, read) pair as 4 * ref + read.
+# An unknown base on either side places the pair outside bins 0..15.
+_REF_CODES = bytes(4 * BASE_TO_IDX.get(chr(i).upper(), 4) for i in range(256))
+_READ_CODES = bytes(BASE_TO_IDX.get(chr(i), 16) for i in range(256))
+_COUNT_BLOCK = 1 << 20
+_CONVERSION_MASKS = tuple(
+    (bytes(int(i == ord(ref)) for i in range(256)),
+     bytes(int(i == ord(query)) for i in range(256)))
+    for ref, query in (('C', 'T'), ('G', 'A'))
+)
 
-    pos_counts = np.zeros((4, 4), dtype=np.int64)
-    neg_counts = np.zeros((4, 4), dtype=np.int64)
 
-    with pysam.AlignmentFile(sam_path, "r") as samfile:
-        for i, read in enumerate(samfile):
-            if i >= n_reads:
-                break
-            if read.is_unmapped or read.is_secondary or read.is_supplementary:
-                continue
-
-            chrom = read.reference_name
-            aligned_pairs = read.get_aligned_pairs(matches_only=True)
-            AS = read.get_tag('AS')
-
-            if aligned_pairs is None or AS < 40:
-                continue
-
-            ref_by_pos = fetch_aligned_reference(read, ref_fasta)
-            for read_pos, ref_pos in aligned_pairs:
-                if ref_pos is None:
+def _aligned_blocks(read, ref_fasta, seq, cigar, *, skip_missing=False):
+    """Yield matched sequence slices, without fetching intervening introns."""
+    chrom = read.reference_name
+    r = read.reference_start
+    q = 0
+    if len(cigar) > 1 and any(op == 6 or op > 8 for op, _ in cigar):
+        # Preserve pysam's handling of padding and uncommon CIGARs.
+        ref_by_pos = {}
+        for start, end in read.get_blocks():
+            try:
+                bases = ref_fasta.fetch(chrom, start, end).upper()
+            except (KeyError, ValueError, OSError):
+                if skip_missing:
                     continue
+                raise
+            ref_by_pos.update(enumerate(bases, start))
+        for qp, rp in read.get_aligned_pairs(matches_only=True):
+            if qp is None or rp is None:
+                continue
+            if skip_missing and (rp not in ref_by_pos or qp >= len(seq)):
+                continue
+            yield ref_by_pos[rp], seq[qp]
+        return
 
-                try:
-                    ref_base = ref_by_pos[ref_pos]
-                    read_base = read.query_sequence[read_pos]
+    for op, length in cigar:
+        if op in (0, 7, 8):  # M, =, X
+            try:
+                ref = ref_fasta.fetch(chrom, r, r + length).upper()
+            except (KeyError, ValueError, OSError):
+                if not skip_missing:
+                    raise
+            else:
+                query = seq[q:q + length]
+                if len(ref) != length or len(query) != length:
+                    if not skip_missing:
+                        raise ValueError(f"Incomplete alignment block at {chrom}:{r}")
+                    n = min(len(ref), len(query))
+                    ref, query = ref[:n], query[:n]
+                yield ref, query
+            q += length
+            r += length
+        elif op in (1, 4):  # I, S
+            q += length
+        elif op in (2, 3):  # D, N
+            r += length
+        # H consumes neither sequence.
 
-                    if ref_base in ref_bases and read_base in ref_bases:
-                        ref_idx = BASE_TO_IDX[ref_base]
-                        read_idx = BASE_TO_IDX[read_base]
 
-                        if read.is_reverse:
-                            neg_counts[ref_idx, read_idx] += 1
-                        else:
-                            pos_counts[ref_idx, read_idx] += 1
-                except:
-                    continue
+def count_conversions(read, ref_fasta, seq, cigar, is_reverse):
+    """Count C/T on + or G/A on - for the original AS adjustment."""
+    target = 'A' if is_reverse else 'T'
+    if target not in seq:
+        return 0
+    ref_mask, query_mask = _CONVERSION_MASKS[is_reverse]
+    count = 0
+    for ref, query in _aligned_blocks(read, ref_fasta, seq, cigar):
+        if target not in query:
+            continue
+        # Byte masks contain only 0 and 1, so each matching pair sets one bit.
+        a = int.from_bytes(ref.encode('ascii').translate(ref_mask), 'little')
+        b = int.from_bytes(query.encode('ascii').translate(query_mask), 'little')
+        both = a & b
+        count += both.bit_count() if hasattr(int, 'bit_count') else bin(both).count('1')
+    return count
 
-    ref_fasta.close()
 
-    def build_prob_matrix(counts):
-        row_sums = counts.sum(axis=1, keepdims=True)
-        safe_sums = np.where(row_sums == 0, 1, row_sums)
-        prob_matrix = counts / safe_sums
+class _StrandCounts:
+    """Accumulate aligned pairs in bounded buffers before counting in NumPy."""
+    def __init__(self):
+        self.clipped = {b: 0 for b in 'ATCG'}
+        self.counts = np.zeros((4, 4), dtype=np.int64)
+        self.refs = bytearray()
+        self.queries = bytearray()
 
-        log_prob_matrix = np.log(np.maximum(prob_matrix, EPSILON))
-        return prob_matrix, log_prob_matrix
+    def add_block(self, ref, query):
+        self.refs.extend(ref.encode('ascii'))
+        self.queries.extend(query.encode('ascii'))
+        if len(self.refs) >= _COUNT_BLOCK:
+            self.flush()
 
-    pos_prob_matrix, pos_log_prob_matrix = build_prob_matrix(pos_counts)
-    neg_prob_matrix, neg_log_prob_matrix = build_prob_matrix(neg_counts)
+    def flush(self):
+        if not self.refs:
+            return
+        codes = np.frombuffer(self.refs.translate(_REF_CODES), dtype=np.uint8)
+        codes += np.frombuffer(self.queries.translate(_READ_CODES), dtype=np.uint8)
+        self.counts += np.bincount(codes, minlength=16)[:16].reshape(4, 4)
+        self.refs.clear()
+        self.queries.clear()
 
-    return (pos_prob_matrix, neg_prob_matrix, pos_log_prob_matrix, neg_log_prob_matrix)
+    def parameters(self):
+        self.flush()
+        total = sum(self.clipped.values())
+        theta = {b: n / total if n else EPSILON for b, n in self.clipped.items()}
+        norm = sum(theta.values())
+        theta = {b: v / norm for b, v in theta.items()}
+        log_theta = {b: np.log(v) for b, v in theta.items()}
+        sums = self.counts.sum(axis=1, keepdims=True)
+        matrix = self.counts / np.maximum(sums, 1)
+        return theta, log_theta, matrix, np.log(np.maximum(matrix, EPSILON))
+
+
+def estimate_parameters(sam_path, ref_fasta_path, n_reads=10000000):
+    """Estimate H0 and H1 in one pass over the same first n input records."""
+    strands = (_StrandCounts(), _StrandCounts())
+    with pysam.FastaFile(ref_fasta_path) as fasta, pysam.AlignmentFile(sam_path) as sam:
+        for read in islice(sam, n_reads):
+            cigar = read.cigartuples
+            if not cigar:
+                continue
+            seq = read.query_sequence
+            if not seq:
+                continue
+            strand = strands[read.is_reverse]
+
+            # H0 includes clips from all records, before the H1 filters.
+            q = 0
+            for op, length in cigar:
+                if op == 4:
+                    frag = seq[q:q + length]
+                    for base in 'ATCG':
+                        strand.clipped[base] += frag.count(base)
+                if op in (0, 1, 4, 7, 8):
+                    q += length
+
+            if (read.is_unmapped or read.is_secondary or read.is_supplementary
+                    or read.get_tag('AS') < 40):
+                continue
+            for ref, query in _aligned_blocks(read, fasta, seq, cigar, skip_missing=True):
+                strand.add_block(ref, query)
+
+    pos, neg = (strand.parameters() for strand in strands)
+    return (pos[0], neg[0], pos[1], neg[1], pos[2], neg[2], pos[3], neg[3])
+
 
 def calculate_log_likelihood_ratio(seq, ref, bg_log_freq, log_trans_mat):
     """Calculate the LLR for the complete soft-clipped fragment."""
@@ -262,27 +277,35 @@ def calculate_log_likelihood_ratio(seq, ref, bg_log_freq, log_trans_mat):
     return float(log_lr)
 
 
-def simulate_h0_distribution(ref, n_sim, bg_freq, bg_log_freq, log_trans_mat):
-    """Simulate whole-fragment LLRs under H0, keeping the reference fixed."""
-    ref = ref.upper()
-    if not ref:
-        raise ValueError("Reference fragment must not be empty")
-
-    probs = np.array([bg_freq[b] for b in 'ATCG'], dtype=float)
-    probs /= probs.sum()
+def _simulate_cutoff(ref, bg_log_freq, log_trans_mat, alpha):
+    """Use the original RandomState stream, drawing one uniform per position."""
     bg_logs = np.array([bg_log_freq[b] for b in 'ATCG'])
-    score_table = np.vstack((log_trans_mat - bg_logs, np.zeros((1, 4))))
-    ref_idx = np.array([BASE_TO_IDX.get(b, 4) for b in ref])
+    probs = np.array([float(np.exp(x)) for x in bg_logs], dtype=float)
+    probs /= probs.sum()
+    # RandomState.choice(p=...) normalizes its cumulative probabilities again.
+    cdf = probs.cumsum()
+    cdf /= cdf[-1]
+    scores = np.vstack((log_trans_mat - bg_logs, np.zeros((1, 4)))).ravel()
+    offsets = np.array([4 * BASE_TO_IDX.get(b, 4) for b in ref], dtype=np.uint8)
+    simulated = np.empty(BOOTSTRAP_N_SIM)
+    for start in range(0, BOOTSTRAP_N_SIM, BOOTSTRAP_BATCH_SIZE):
+        end = min(start + BOOTSTRAP_BATCH_SIZE, BOOTSTRAP_N_SIM)
+        draws = np.random.random_sample((end - start, len(ref)))
+        # Equivalent to searchsorted(cdf, draws, side='right') for four bases.
+        # Keep draws for N positions too, with their original score of zero.
+        idx = (draws >= cdf[0]).astype(np.uint8)
+        idx += draws >= cdf[1]
+        idx += draws >= cdf[2]
+        idx += offsets
+        simulated[start:end] = scores[idx].sum(axis=1)
 
-    # Each row is a simulated read; ref is the fixed candidate reference.
-    seq_idx = np.random.choice(4, size=(n_sim, len(ref)), p=probs).astype(np.uint8)
-    scores = score_table[ref_idx[None, :], seq_idx]
-    del seq_idx
-    return scores.sum(axis=1)
+    rank = int(alpha * (BOOTSTRAP_N_SIM + 1))
+    simulated.partition(-rank)
+    return float(simulated[-rank])
 
 
 def bootstrap_supports_alignment(seq, ref, bg_log_freq, log_trans_mat, cache,
-                                 alpha, observed_llr=None):
+                                 alpha, observed_llr=None, stats=None):
     """Test the whole fragment; cache one cutoff per reference composition."""
     if len(seq) != len(ref) or not seq:
         return False
@@ -301,18 +324,14 @@ def bootstrap_supports_alignment(seq, ref, bg_log_freq, log_trans_mat, cache,
     ref_key = tuple(fixed_ref.count(b) for b in 'ATCG')
     key = (ref_key, alpha, BOOTSTRAP_N_SIM)
 
+    if stats is not None:
+        stats['tests'] += 1
     if key not in cache:
-        bg_freq = {b: float(np.exp(bg_log_freq[b])) for b in 'ATCG'}
-        sim_scores = np.empty(BOOTSTRAP_N_SIM)
-        for start in range(0, BOOTSTRAP_N_SIM, BOOTSTRAP_BATCH_SIZE):
-            end = min(start + BOOTSTRAP_BATCH_SIZE, BOOTSTRAP_N_SIM)
-            sim_scores[start:end] = simulate_h0_distribution(
-                fixed_ref, end - start, bg_freq, bg_log_freq, log_trans_mat)
-
-        # For p = (1 + exceedances) / (N + 1), compare with the rank-th largest score.
-        rank = int(alpha * (BOOTSTRAP_N_SIM + 1))
-        sim_scores.sort()
-        cutoff = float(sim_scores[-rank])
+        started = time.perf_counter()
+        cutoff = _simulate_cutoff(fixed_ref, bg_log_freq, log_trans_mat, alpha)
+        if stats is not None:
+            stats['misses'] += 1
+            stats['simulation_s'] += time.perf_counter() - started
         if len(cache) >= BOOTSTRAP_CACHE_SIZE:
             cache.clear()
         cache[key] = cutoff
@@ -376,101 +395,38 @@ def create_shifted_read(read, is_5_end, ref_fasta, tolerate_c2u):
 
     return shifted, 1
 
-def process_softclip_from_splice(read, ref_fasta, splice_sites, exons_by_transcript, softclip_len, is_5_end, basetheta, transmatrix,tolerate_c2u):
-
-    chrom = read.reference_name
-    ref_start = read.reference_start
-    ref_end = read.reference_end
+def process_softclip_from_splice(read, ref_fasta, sites, softclip_len, is_5_end, tolerate_c2u):
+    """Choose the first highest-scoring transcript, as in the original GTF scan."""
+    junction = read.reference_start if is_5_end else read.reference_end
+    candidates = sites.get(junction)
+    best = (0.0, None, 0, 0, '')
+    if not candidates:
+        return best
     is_reverse = read.is_reverse
+    strand = '-' if is_reverse else '+'
     seq = read.query_sequence
-
-    junction_pos = ref_start if is_5_end else ref_end
-    site_type = 'acceptor' if is_5_end else 'donor'
-
-
-    if chrom not in splice_sites:
-        return 0.0, None, 0, 0, 0, 0, ''
-    if junction_pos not in splice_sites[chrom]:
-        return 0.0, None, 0, 0, 0, 0, ''
-
-    best_match = 0.0
-    best_tid = None
-    best_intron_len = 0
-    best_exon_start = 0
-    best_delta_AS = 0
-    best_LLR = 0
-    best_ref_seq = ''
-
-    for site_info in splice_sites[chrom][junction_pos]:
-        site_strand, tid, stype = site_info
-        if stype != site_type:
+    clip = seq[:softclip_len] if is_5_end else seq[-softclip_len:]
+    seen = set()
+    for site_strand, tid, acceptor, start, end in candidates:
+        if site_strand != strand or acceptor != is_5_end or end - start < softclip_len:
             continue
-
-        if (site_strand == '+' and not is_reverse) or (site_strand == '-' and is_reverse):
-            exons = exons_by_transcript[tid]
-
-            if is_5_end:
-                prev_exon = None
-                for i in range(len(exons)):
-                    if exons[i][1] == junction_pos and i > 0:  # Find the acceptor position.
-                        prev_exon = exons[i-1]
-                        break
-                if prev_exon is None:
-                    continue
-
-                exon_length = prev_exon[2] - prev_exon[1] + 1
-                if softclip_len > exon_length:
-                    continue
-
-                exon_seq = ref_fasta.fetch(chrom, prev_exon[2] - softclip_len + 1, prev_exon[2] + 1).upper()
-                softclip_seq = seq[:softclip_len]
-                tmp_LLR = calculate_log_likelihood_ratio(softclip_seq,exon_seq,basetheta,transmatrix)
-
-            else:
-                next_exon = None
-                for i in range(len(exons)):
-                    if exons[i][2] + 1 == junction_pos and i < len(exons) - 1:  # Find the donor position.
-                        next_exon = exons[i+1]
-                        break
-                if next_exon is None:
-                    continue
-
-                exon_length = next_exon[2] - next_exon[1] + 1
-                if softclip_len > exon_length:
-                    continue
-
-                exon_seq = ref_fasta.fetch(chrom, next_exon[1], next_exon[1] + softclip_len).upper()
-                softclip_seq = seq[-softclip_len:]
-                tmp_LLR = calculate_log_likelihood_ratio(softclip_seq,exon_seq,basetheta,transmatrix)
-
-
-            mismatch_count = calculate_mismatch(exon_seq, softclip_seq, is_reverse,tolerate_c2u)
-            match_rate = (len(exon_seq) - mismatch_count) / len(exon_seq)
-
-            if match_rate > best_match:
-                best_match = match_rate
-                best_tid = tid
-                best_delta_AS = len(exon_seq) - int(mismatch_count + mismatch_count)
-                best_LLR = tmp_LLR
-                best_ref_seq = exon_seq
-
-
-                if is_5_end:
-                    for i in range(len(exons)):
-                        if exons[i][1] == junction_pos and i > 0:
-                            best_intron_len = exons[i][1] - exons[i-1][2] - 1
-                            best_exon_start = prev_exon[2] - softclip_len + 1
-                            break
-                else:
-                    for i in range(len(exons)):
-                        if exons[i][2] + 1 == junction_pos and i < len(exons) - 1:
-                            best_intron_len = exons[i+1][1] - exons[i][2] - 1
-                            best_exon_start = next_exon[1]
-                            break
-        else:
+        exon_start = end - softclip_len if is_5_end else start
+        # Identical reference intervals tie; the first transcript wins.
+        if exon_start in seen:
             continue
-
-    return best_match, best_tid, best_intron_len, best_exon_start, best_delta_AS, best_LLR, best_ref_seq
+        seen.add(exon_start)
+        ref = ref_fasta.fetch(read.reference_name, exon_start, exon_start + softclip_len).upper()
+        if len(ref) != softclip_len:
+            raise ValueError("Read and reference fragments must have the same length")
+        mm = calculate_mismatch(ref, clip, is_reverse, tolerate_c2u)
+        match = (len(ref) - mm) / len(ref)
+        if match > best[0]:
+            intron = junction - end if is_5_end else start - junction
+            best = match, tid, intron, exon_start, ref
+            if match == 1:
+                break
+    # Compute the LLR only if the winner actually needs a bootstrap test.
+    return best
 
 
 def process_softclip_from_genome(read, ref_fasta,tolerate_c2u):
@@ -532,11 +488,11 @@ def merge_cigar_tuples(cigar_tuples):
             merged.append((op, length))
     return merged
 
-def correct_softclip_chunk(reads, ref_fasta_path,
+def correct_softclip_chunk(reads, ref_fasta,
                           pos_log_theta, neg_log_theta,
                           pos_log_transfer_matrix, neg_log_transfer_matrix,
-                          bootstrap_cache_plus, bootstrap_cache_minus,exons_by_transcript, splice_sites,tolerate_c2u, alpha=0.005):
-    ref_fasta = pysam.FastaFile(ref_fasta_path)
+                          splice_sites, tolerate_c2u, alpha, stats):
+    bootstrap_cache_plus, bootstrap_cache_minus = {}, {}
     total_processed_reads = []
     process_in_splice = []
 
@@ -555,25 +511,13 @@ def correct_softclip_chunk(reads, ref_fasta_path,
 
         if ('A' in seq and not is_reverse) or ('T' in seq and is_reverse):
             if tolerate_c2u:
-                ref_by_pos = fetch_aligned_reference(read, ref_fasta)
-                for read_pos, ref_pos in read.get_aligned_pairs(matches_only=True):
-                    if read_pos is None or ref_pos is None:
-                        continue
-                    read_base = seq[read_pos]
-                    ref_base = ref_by_pos[ref_pos]
-                    if not is_reverse and ref_base == 'C' and read_base == 'T':
-                        AS += 1
-                    elif is_reverse and ref_base == 'G' and read_base == 'A':
-                        AS += 1
+                AS += count_conversions(read, ref_fasta, seq, cigar_tuples, is_reverse)
             if AS < 0:
                 AS = 0
 
         read.set_tag('AS', AS, value_type='i')
 
-        ################## correct fake softclip in splice junctions by match previous or next exon  #######################################
-        ################## correct fake softclip in splice junctions by match previous or next exon   #######################################
-        # extract softclip
-        read.set_tag('SC', "NO")
+        # Test annotated splice junctions before contiguous genomic rescue.
         softclip_5 = 0
         softclip_3 = 0
         if cigar_tuples[0][0] == 4:  # 5' softclip
@@ -592,43 +536,35 @@ def correct_softclip_chunk(reads, ref_fasta_path,
         trim_5 = trim_3 = 0
         sites = splice_sites.get(chrome, {})
 
-        # process 5' softclip
-        best_5_match, best_5_tid, best_5_intron_len, best_5_exon_start, best_5_delta_AS, best_5_LLR, best_5_ref_seq = 0.0, None, 0, 0, 0, 0, ''
-
-
-        if softclip_5 >= min_softclip:
-            best_5_match, best_5_tid, best_5_intron_len, best_5_exon_start, best_5_delta_AS, best_5_LLR, best_5_ref_seq = process_softclip_from_splice(
-                read, ref_fasta, splice_sites, exons_by_transcript, softclip_5, True, log_theta, log_transfer_matrix,tolerate_c2u)
-
-            # Try the annotated +1 boundary only when the original boundary is unannotated.
-            if best_5_tid is None and read.reference_start not in sites and read.reference_start + 1 in sites:
+        # A one-base shift is allowed only at an unannotated boundary.
+        empty = (0.0, None, 0, 0, '')
+        best_5 = best_3 = empty
+        if sites and softclip_5 >= min_softclip:
+            best_5 = process_softclip_from_splice(
+                read, ref_fasta, sites, softclip_5, True, tolerate_c2u)
+            if (best_5[1] is None and read.reference_start not in sites
+                    and read.reference_start + 1 in sites):
                 shifted, moved_score = create_shifted_read(read, True, ref_fasta, tolerate_c2u)
-                if shifted is not None:
-                    candidate = process_softclip_from_splice(
-                        shifted, ref_fasta, splice_sites, exons_by_transcript,
-                        softclip_5 + 1, True, log_theta, log_transfer_matrix, tolerate_c2u)
-                    if candidate[1] is not None and candidate[0] > 0.5:
-                        best_5_match, best_5_tid, best_5_intron_len, best_5_exon_start, best_5_delta_AS, best_5_LLR, best_5_ref_seq = candidate
-                        shift_5, old_score_5 = 1, moved_score
+                candidate = process_softclip_from_splice(
+                    shifted, ref_fasta, sites, softclip_5 + 1, True, tolerate_c2u)
+                if candidate[1] is not None and candidate[0] > 0.5:
+                    best_5 = candidate
+                    shift_5, old_score_5 = 1, moved_score
 
-
-        #  3' softclip
-        best_3_match, best_3_tid, best_3_intron_len, best_3_exon_start, best_3_delta_AS, best_3_LLR, best_3_ref_seq = 0.0, None, 0, 0, 0, 0, ''
-
-        if softclip_3 >= min_softclip:
-            best_3_match, best_3_tid, best_3_intron_len, best_3_exon_start, best_3_delta_AS, best_3_LLR, best_3_ref_seq = process_softclip_from_splice(
-                read, ref_fasta, splice_sites, exons_by_transcript, softclip_3, False, log_theta, log_transfer_matrix,tolerate_c2u)
-
-            if best_3_tid is None and read.reference_end not in sites and read.reference_end - 1 in sites:
+        if sites and softclip_3 >= min_softclip:
+            best_3 = process_softclip_from_splice(
+                read, ref_fasta, sites, softclip_3, False, tolerate_c2u)
+            if (best_3[1] is None and read.reference_end not in sites
+                    and read.reference_end - 1 in sites):
                 shifted, moved_score = create_shifted_read(read, False, ref_fasta, tolerate_c2u)
-                if shifted is not None:
-                    candidate = process_softclip_from_splice(
-                        shifted, ref_fasta, splice_sites, exons_by_transcript,
-                        softclip_3 + 1, False, log_theta, log_transfer_matrix, tolerate_c2u)
-                    if candidate[1] is not None and candidate[0] > 0.5:
-                        best_3_match, best_3_tid, best_3_intron_len, best_3_exon_start, best_3_delta_AS, best_3_LLR, best_3_ref_seq = candidate
-                        shift_3, old_score_3 = 1, moved_score
+                candidate = process_softclip_from_splice(
+                    shifted, ref_fasta, sites, softclip_3 + 1, False, tolerate_c2u)
+                if candidate[1] is not None and candidate[0] > 0.5:
+                    best_3 = candidate
+                    shift_3, old_score_3 = 1, moved_score
 
+        best_5_match, best_5_tid, best_5_intron_len, best_5_exon_start, best_5_ref_seq = best_5
+        best_3_match, best_3_tid, best_3_intron_len, _, best_3_ref_seq = best_3
 
         # only correct read with soft-clipped bases >= min_softclip
         candidate_len_5 = softclip_5 + shift_5
@@ -637,7 +573,7 @@ def correct_softclip_chunk(reads, ref_fasta_path,
             modify_5 = best_5_match == 1 or (
                 best_5_match >= match_ratio and bootstrap_supports_alignment(
                     seq[:candidate_len_5], best_5_ref_seq, log_theta, log_transfer_matrix,
-                    bootstrap_cache, alpha, observed_llr=best_5_LLR))
+                    bootstrap_cache, alpha, stats=stats))
         else:
             modify_5 = False
 
@@ -645,7 +581,7 @@ def correct_softclip_chunk(reads, ref_fasta_path,
             modify_3 = best_3_match == 1 or (
                 best_3_match >= match_ratio and bootstrap_supports_alignment(
                     seq[-candidate_len_3:], best_3_ref_seq, log_theta, log_transfer_matrix,
-                    bootstrap_cache, alpha, observed_llr=best_3_LLR))
+                    bootstrap_cache, alpha, stats=stats))
         else:
             modify_3 = False
 
@@ -789,7 +725,7 @@ def correct_softclip_chunk(reads, ref_fasta_path,
             accepted = matchratio >= 0.95
             if not accepted and matchratio >= match_ratio:
                 accepted = bootstrap_supports_alignment(
-                    soft_seq, ref_seq, log_theta, log_transfer_matrix, bootstrap_cache, alpha)
+                    soft_seq, ref_seq, log_theta, log_transfer_matrix, bootstrap_cache, alpha, stats=stats)
             if not accepted:
                 result_record.append((False, matchratio))
                 continue
@@ -815,12 +751,7 @@ def correct_softclip_chunk(reads, ref_fasta_path,
 
         if corrected:
             # rebuild cigar
-            merged_cigar = merge_cigar_tuples(new_cigar)
-            cigar_str_parts = []
-            for op, length in merged_cigar:
-                op_char = "MIDNSHP=X"[op]
-                cigar_str_parts.append(f"{length}{op_char}")
-            read.cigarstring = ''.join(cigar_str_parts)
+            read.cigartuples = merge_cigar_tuples(new_cigar)
 
             # re-score
             current_AS = read.get_tag('AS')
@@ -836,74 +767,103 @@ def correct_softclip_chunk(reads, ref_fasta_path,
                 read.set_tag('SC', splicetag + "_NO_" +  str(best_match))
         total_processed_reads.append(read)
 
-    ref_fasta.close()
-    sorted_read_list = sorted(total_processed_reads, key=lambda read: (int(read.query_name[2:].split('_')[0]),int(read.query_name.split('_')[1]) if '_' in read.query_name else 0))
-    return sorted_read_list
+    total_processed_reads.sort(key=_read_sort_key)
+    return total_processed_reads
 
-def correct_softclip_chunk_wrapper(args):
-    chunk_id, read_strs, ref_fasta_path,  pos_log_theta, neg_log_theta, pos_log_transfer_matrix,\
-    neg_log_transfer_matrix, bootstrap_cache_plus, bootstrap_cache_minus, alpha, samheader,exons_by_transcript, splice_sites,tolerate_c2u = args
 
-    # Seed by chunk, so process scheduling does not change the random stream.
+def _read_sort_key(read):
+    name = read.query_name
+    first = int(name[2:].partition('_')[0])
+    return first, int(name.split('_', 2)[1]) if '_' in name else 0
+
+
+def _batches(sam, size):
+    records = iter(sam)
+    while True:
+        batch = list(islice(records, size))
+        if not batch:
+            break
+        yield batch
+
+
+def _correct_batch(chunk_id, reads, fasta, params):
+    # Re-seed and restart both strand caches even when reusing a worker.
     np.random.seed((22 + chunk_id) % (2 ** 32))
+    stats = Counter(reads=len(reads))
+    started = time.perf_counter()
+    result = correct_softclip_chunk(reads, fasta, *params, stats=stats)
+    stats['correction_s'] = time.perf_counter() - started
+    return result, stats
 
-    reads = []
-    header = pysam.AlignmentHeader().from_dict(samheader)
 
-    for read_str in read_strs:
-        read = pysam.AlignedSegment().fromstring(read_str, header)
-        reads.append(read)
+def _init_worker(fasta_path, header_dict, params):
+    global _worker_fasta, _worker_header, _worker_params
+    _worker_header = pysam.AlignmentHeader.from_dict(header_dict)
+    _worker_fasta = pysam.FastaFile(fasta_path)
+    _worker_params = params
 
-    read_strs.clear()  # Read objects now hold the data; release the SAM input strings.
 
-    processed_reads = correct_softclip_chunk(
-        reads, ref_fasta_path,
-        pos_log_theta, neg_log_theta,
-        pos_log_transfer_matrix, neg_log_transfer_matrix,
-        bootstrap_cache_plus, bootstrap_cache_minus,exons_by_transcript, splice_sites,tolerate_c2u, alpha
-    )
+def _worker_batch(chunk_id, lines):
+    reads = [pysam.AlignedSegment.fromstring(line, _worker_header) for line in lines]
+    lines.clear()
+    result, stats = _correct_batch(chunk_id, reads, _worker_fasta, _worker_params)
+    return [read.tostring() for read in result], stats
 
-    processed_strs = [read.tostring() for read in processed_reads]
 
-    return chunk_id, processed_strs
+def _write_result(future, outfile, header):
+    lines, stats = future.get()
+    for line in lines:
+        outfile.write(pysam.AlignedSegment.fromstring(line, header))
+    return stats
 
-def write_completed_results(outfile, submitted_tasks, results_cache, next_write_id, header):
-    """
-    output results
-    """
-    i = 0
-    while i < len(submitted_tasks):
-        chunk_id, future = submitted_tasks[i]
 
-        if future.ready():
-            result_id, processed_strs = future.get()
-            results_cache[result_id] = processed_strs
-            submitted_tasks.pop(i)
-        else:
-            i += 1
+def _process_records(sam, outfile, fasta_path, params, batch_size, processes):
+    total = Counter()
+    if processes == 1:
+        # Keep AlignedSegment objects in-process, avoiding two SAM round trips.
+        with pysam.FastaFile(fasta_path) as fasta:
+            for chunk_id, reads in enumerate(_batches(sam, batch_size)):
+                corrected, stats = _correct_batch(chunk_id, reads, fasta, params)
+                total.update(stats)
+                for read in corrected:
+                    outfile.write(read)
+                del corrected, reads
+        return total
 
-    while next_write_id in results_cache:
-        processed_strs = results_cache.pop(next_write_id)
-        for read_str in processed_strs:
-            read = pysam.AlignedSegment().fromstring(read_str, header)
-            outfile.write(read)
-        next_write_id += 1
+    header = sam.header
+    pending = deque()
+    with mp.Pool(processes, initializer=_init_worker,
+                 initargs=(fasta_path, header.to_dict(), params)) as pool:
+        for chunk_id, reads in enumerate(_batches(sam, batch_size)):
+            lines = [read.tostring() for read in reads]
+            reads.clear()
+            pending.append(pool.apply_async(_worker_batch, (chunk_id, lines)))
+            # Bound memory and preserve batch order without polling or sleeps.
+            if len(pending) >= 2 * processes:
+                total.update(_write_result(pending.popleft(), outfile, header))
+        while pending:
+            total.update(_write_result(pending.popleft(), outfile, header))
+    return total
 
-    return next_write_id
 
 def main(sam_input, reference_fasta, output_sam, chunk_size=chunk_size, alpha=pvalue, n_processes=Threads):
+    final_path = os.path.splitext(output_sam)[0] + ".bam" if outbam else output_sam
+    if os.path.exists(final_path):
+        for source in (sam_input, reference_fasta, gtffile):
+            if source != 'none' and os.path.exists(source) and os.path.samefile(source, final_path):
+                raise ValueError(f"Output would overwrite an input file: {final_path}")
 
-    exons_by_transcript, splice_sites = load_exons_and_splice_sites(gtffile)
-
-    print("Precomputing strand-specific parameters from first 10,000,000 aligned reads...")
-
-    pos_theta, neg_theta, pos_log_theta, neg_log_theta = compute_softclip_base_freq(sam_input, n_reads=10000000)
+    started = time.perf_counter()
+    splice_sites = load_splice_sites(gtffile)
+    print(f"Loaded annotations in {time.perf_counter() - started:.2f} s", flush=True)
+    started = time.perf_counter()
+    print("Estimating strand parameters from the first 10,000,000 records in one pass...", flush=True)
+    (pos_theta, neg_theta, pos_log_theta, neg_log_theta,
+     pos_transfer_matrix, neg_transfer_matrix, pos_log_transfer_matrix,
+     neg_log_transfer_matrix) = estimate_parameters(sam_input, reference_fasta)
+    print(f"Estimated parameters in {time.perf_counter() - started:.2f} s", flush=True)
     print(f"\nPositive strand softclip region base frequencies (H0): {pos_theta}")
     print(f"Negative strand softclip region base frequencies (H0): {neg_theta}")
-
-    pos_transfer_matrix, neg_transfer_matrix, pos_log_transfer_matrix, neg_log_transfer_matrix = build_strand_specific_transfer_matrices(
-        sam_input, reference_fasta, n_reads=10000000
-    )
 
     print("\nPositive strand transfer matrix (H1:ref → read):")
     print("       A      T      C      G")
@@ -922,100 +882,37 @@ def main(sam_input, reference_fasta, output_sam, chunk_size=chunk_size, alpha=pv
 
 
     print(f"\nWhole-fragment conditional H0 bootstrap: {BOOTSTRAP_N_SIM} simulations per reference condition")
-    # Reference-dependent cutoffs are computed only when a candidate needs them.
-    # Each chunk receives separate caches for the two strands.
-    bootstrap_cache_plus = {}
-    bootstrap_cache_minus = {}
+    params = (pos_log_theta, neg_log_theta, pos_log_transfer_matrix,
+              neg_log_transfer_matrix, splice_sites,
+              tolerate_c2u, alpha)
+    print(f"\nCorrecting in batches of {chunk_size} with {n_processes} process(es)...", flush=True)
+    started = time.perf_counter()
+    with ExitStack() as stack:
+        # Use a private intermediate for --bam so sorting never reads its own output.
+        destination, mode = output_sam, "w"
+        if outbam:
+            bam_path = final_path
+            tmpdir = stack.enter_context(tempfile.TemporaryDirectory(
+                dir=os.path.dirname(os.path.abspath(bam_path))))
+            destination, mode = os.path.join(tmpdir, "unsorted.bam"), "wb0"
 
+        with pysam.AlignmentFile(sam_input) as sam:
+            with pysam.AlignmentFile(destination, mode, header=sam.header) as outfile:
+                total = _process_records(sam, outfile, reference_fasta, params, chunk_size, n_processes)
+        elapsed = time.perf_counter() - started
+        print(f"Processed {total['reads']} reads in {elapsed:.2f} s including I/O", flush=True)
+        # Multiple processes overlap. Compare sums over the same batches.
+        fraction = total['simulation_s'] / total['correction_s'] if total['correction_s'] else 0
+        print(f"Ran {total['tests']} bootstrap tests and simulated {total['misses']} cutoffs. "
+              f"Simulation took {fraction:.1%} of summed batch correction time.", flush=True)
+        if outbam:
+            started = time.perf_counter()
+            pysam.sort("-o", bam_path, "-@", "8", destination)
+            pysam.index(bam_path)
+            print(f"Sorted and indexed BAM in {time.perf_counter() - started:.2f} s", flush=True)
+            destination = bam_path
 
-    print(f"\nStreaming processing in chunks (size={chunk_size}) using {n_processes} processes...")
-
-    chunk_id = 0
-    total_reads = 0
-    submitted_tasks = []
-    results_cache = {}
-    next_write_id = 0
-
-    pool = mp.Pool(processes=n_processes)
-
-    try:
-        with pysam.AlignmentFile(sam_input, "rb") as samfile:
-            header_dict = samfile.header.to_dict()
-
-            with pysam.AlignmentFile(output_sam, "w", header=samfile.header) as outfile:
-                buffer = []
-                max_pending_tasks = n_processes * 2
-
-                for read in samfile:
-                    buffer.append(read)
-                    total_reads += 1
-
-                    if len(buffer) >= chunk_size:
-                        # Count unfinished tasks and results waiting for ordered output.
-                        while len(submitted_tasks) + len(results_cache) >= max_pending_tasks:
-                            next_write_id = write_completed_results(
-                                outfile, submitted_tasks, results_cache, next_write_id, samfile.header
-                            )
-                            if len(submitted_tasks) + len(results_cache) >= max_pending_tasks:
-                                time.sleep(0.01)
-
-                        read_strs = [r.tostring() for r in buffer]
-
-                        task_args = (
-                            chunk_id, read_strs, reference_fasta,
-                            pos_log_theta, neg_log_theta,
-                            pos_log_transfer_matrix, neg_log_transfer_matrix,
-                            bootstrap_cache_plus, bootstrap_cache_minus, alpha, header_dict, exons_by_transcript, splice_sites,tolerate_c2u
-                        )
-
-                        future = pool.apply_async(correct_softclip_chunk_wrapper, (task_args,))
-                        submitted_tasks.append((chunk_id, future))
-
-                        buffer = []
-                        chunk_id += 1
-
-                        next_write_id = write_completed_results(
-                            outfile, submitted_tasks, results_cache, next_write_id, samfile.header
-                        )
-
-                # Process the last batch
-                if buffer:
-                    while len(submitted_tasks) + len(results_cache) >= max_pending_tasks:
-                        next_write_id = write_completed_results(
-                            outfile, submitted_tasks, results_cache, next_write_id, samfile.header
-                        )
-                        if len(submitted_tasks) + len(results_cache) >= max_pending_tasks:
-                            time.sleep(0.01)
-                    read_strs = [r.tostring() for r in buffer]
-                    task_args = (
-                        chunk_id, read_strs, reference_fasta,
-                        pos_log_theta, neg_log_theta,
-                        pos_log_transfer_matrix, neg_log_transfer_matrix,
-                        bootstrap_cache_plus, bootstrap_cache_minus, alpha, header_dict,exons_by_transcript, splice_sites,tolerate_c2u
-                    )
-
-                    future = pool.apply_async(correct_softclip_chunk_wrapper, (task_args,))
-                    submitted_tasks.append((chunk_id, future))
-                    chunk_id += 1
-
-                # Process all remaining tasks
-                while submitted_tasks:
-                    next_write_id = write_completed_results(
-                        outfile, submitted_tasks, results_cache, next_write_id, samfile.header)
-                    if submitted_tasks:
-                        time.sleep(0.01)
-
-    finally:
-        pool.terminate()
-        pool.join()
-        print(f"Processed {total_reads} reads in total")
-
-    print(f"\nDone! Corrected softclips written to {output_sam}")
-
-    if outbam:
-        pysam.sort("-o", output_sam[:-3] + "bam", "-@", "8", output_sam)
-        pysam.index(output_sam[:-3] + "bam")
-        os.remove(output_sam)
+    print(f"\nDone! Corrected softclips written to {destination}")
 
 if __name__ == "__main__":
     if outname == "none":
@@ -1026,3 +923,4 @@ if __name__ == "__main__":
     start_time = time.time()
     main(insam, genomefile, output_sam)
     print(f"Total execution time: {time.time() - start_time:.2f} seconds")
+
